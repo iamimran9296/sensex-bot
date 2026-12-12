@@ -2,9 +2,7 @@ name: SENSEX Alert Bot
 
 on:
   schedule:
-    # 3:45 AM UTC = 9:15 AM IST (Monday to Friday)
     - cron: '45 3 * * 1-5'
-    # 9:00 AM UTC = 2:30 PM IST (Monday to Friday)
     - cron: '0 9 * * 1-5'
   workflow_dispatch:
 
@@ -24,7 +22,7 @@ jobs:
       - name: Install dependencies
         run: pip install requests pyotp pytz
 
-      - - name: Run SENSEX Bot
+      - name: Run SENSEX Bot
         env:
           API_KEY: ${{ secrets.API_KEY }}
           TOTP_SECRET: ${{ secrets.TOTP_SECRET }}
