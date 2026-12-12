@@ -1,0 +1,28 @@
+name: SENSEX Alert Bot
+
+on:
+  schedule:
+    # 3:45 AM UTC = 9:15 AM IST (Monday to Friday)
+    - cron: '45 3 * * 1-5'
+    # 9:00 AM UTC = 2:30 PM IST (Monday to Friday)
+    - cron: '0 9 * * 1-5'
+  workflow_dispatch:
+
+jobs:
+  run-sensex-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install requests pyotp pytz
+
+      - name: Run SENSEX Bot
+        run: python bot.py
