@@ -2,7 +2,7 @@ import os
 import time
 import pyotp
 import requests
-from datetime import datetime, time as dtime
+from datetime import datetime, time as dtime, timedelta
 import pytz
 
 # --- CONFIGURATION & SECRETS ---
@@ -15,9 +15,9 @@ IST = pytz.timezone("Asia/Kolkata")
 GROWW_BASE = "https://api.groww.in/v1"
 
 # --- SPEED & RISK SETTINGS ---
-POLL_INTERVAL_SEC = 5       # Fast 5-second live scan (was 20s)
-ALERT_COOLDOWN_SEC = 120    # 2-minute cooldown per wave (was 480s)
-MIN_RETRIGGER_PTS = 80      # Re-alert same side after 80-pt move (was 120)
+POLL_INTERVAL_SEC = 5       # Fast 5-second live scan
+ALERT_COOLDOWN_SEC = 120    # 2-minute cooldown per wave
+MIN_RETRIGGER_PTS = 80      # Re-alert same side after 80-pt move
 
 LOT_SIZE = 20               # BSE SENSEX 1 lot = 20 qty
 DEFAULT_LOTS = 5            # 5 lots = 100 qty
@@ -95,15 +95,31 @@ def get_sensex_spot() -> dict:
 
 
 def get_nearest_expiry() -> str:
-    url = f"{GROWW_BASE}/historical/contracts"
-    params = {"exchange": "BSE", "segment": "FNO", "underlying_symbol": "SENSEX"}
-    resp = groww_session.get(url, params=params, timeout=8)
-    resp.raise_for_status()
-    data = resp.json().get("payload", resp.json())
-    expiries = sorted(data.get("expiries", []))
-    today_str = now_ist().strftime("%Y-%m-%d")
-    valid = [e for e in expiries if e >= today_str]
-    
+    """Fetches nearest active BSE SENSEX F&O expiry with automatic fallback."""
+    today = now_ist().date()
+    today_str = today.strftime("%Y-%m-%d")
+
+    try:
+        url = f"{GROWW_BASE}/historical/contracts"
+        params = {
+            "exchange": "BSE",
+            "segment": "FNO",
+            "underlying_symbol": "SENSEX",
+            "expiry_month": today.strftime("%Y-%m"),
+        }
+        resp = groww_session.get(url, params=params, timeout=8)
+        if resp.status_code == 200:
+            data = resp.json().get("payload", resp.json())
+            expiries = sorted(data.get("expiries", []))
+            valid = [e for e in expiries if e >= today_str]
+            if valid:
+                return valid[0]
+    except Exception as e:
+        print(f"Expiry API warning: {e}")
+
+    # Safe Fallback: Nearest Thursday weekly expiry
+    days_ahead = (3 - today.weekday()) % 7
+    return (today + timedelta(days=days_ahead)).strftime("%Y-%m-%d")
 
 
 def get_filtered_option(expiry: str, spot: float, opt_type: str) -> dict | None:
