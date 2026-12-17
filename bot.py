@@ -103,7 +103,7 @@ def get_nearest_expiry() -> str:
     expiries = sorted(data.get("expiries", []))
     today_str = now_ist().strftime("%Y-%m-%d")
     valid = [e for e in expiries if e >= today_str]
-    return valid[0] if valid else expiries[-1]
+    r
 
 
 def get_filtered_option(expiry: str, spot: float, opt_type: str) -> dict | None:
