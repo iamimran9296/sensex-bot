@@ -1,394 +1,273 @@
 import os
 import time
-import datetime
-from collections import deque
-import pytz
 import pyotp
 import requests
+from datetime import datetime, time as dtime
+import pytz
 
-# ==========================================
-# 1. CREDENTIALS (READ FROM GITHUB SECRETS)
-# ==========================================
-API_KEY = os.environ.get("API_KEY")
-TOTP_SECRET = os.environ.get("TOTP_SECRET")
-TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
-CHAT_ID = "998531939"
-
-# ==========================================
-# 2. REGIME & RISK SETTINGS
-# ==========================================
-COOLDOWN_SECONDS = 300       # 5-min pause after trade exit
-RUNNER_TRAIL_GAP = 75        # Uncapped trailing stop gap in One-Way Trend mode
-BREAKEVEN_TRIGGER = 75       # Lock breakeven + 20 pts once +75 pts in profit
+# --- CONFIGURATION & SECRETS ---
+API_KEY = os.environ.get("API_KEY", "").strip()
+TOTP_SECRET = os.environ.get("TOTP_SECRET", "").strip()
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
+CHAT_ID = "998531939"  # Strict personal chat ID
 
 IST = pytz.timezone("Asia/Kolkata")
+GROWW_BASE = "https://api.groww.in/v1"
 
-# ==========================================
-# 3. HELPER FUNCTIONS
-# ==========================================
-def send_telegram(message, silent=False):
+# --- SPEED & RISK SETTINGS ---
+POLL_INTERVAL_SEC = 5       # Fast 5-second live scan (was 20s)
+ALERT_COOLDOWN_SEC = 120    # 2-minute cooldown per wave (was 480s)
+MIN_RETRIGGER_PTS = 80      # Re-alert same side after 80-pt move (was 120)
+
+LOT_SIZE = 20               # BSE SENSEX 1 lot = 20 qty
+DEFAULT_LOTS = 5            # 5 lots = 100 qty
+MAX_DAILY_LOSS = 6000       # Hard daily loss cap (-₹6,000)
+MAX_RISK_PER_TRADE = 2500   # Max risk per trade (₹2,500 = 25 pts on 5 lots)
+
+# --- PERSISTENT HTTP SESSIONS (Keep-Alive for lower latency) ---
+groww_session = requests.Session()
+tg_session = requests.Session()
+
+SESSION_STATE = {
+    "date": None,
+    "open_price": None,
+    "regime": "SCANNING",
+    "alert_count": 0,
+    "last_alert_ts": 0,
+    "last_signal_side": None,
+    "last_trigger_level": None,
+}
+
+
+def now_ist():
+    return datetime.now(IST)
+
+
+def send_telegram(text: str):
+    if not TELEGRAM_TOKEN:
+        print("Missing TELEGRAM_TOKEN")
+        return
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": CHAT_ID,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
     try:
-        requests.post(
-            url,
-            json={"chat_id": CHAT_ID, "text": message, "disable_notification": silent},
-            timeout=5
-        )
+        r = tg_session.post(url, json=payload, timeout=5)
+        if r.status_code != 200:
+            print(f"Telegram error {r.status_code}: {r.text}")
     except Exception as e:
-        print("Telegram error:", e)
+        print(f"Telegram exception: {e}")
 
-def get_access_token():
+
+def get_groww_access_token() -> str:
     totp = pyotp.TOTP(TOTP_SECRET).now()
-    url = "https://api.groww.in/v1/token/api/access"
+    url = f"{GROWW_BASE}/token/api/access"
     headers = {
         "Authorization": f"Bearer {API_KEY}",
-        "Content-Type": "application/json"
+        "Content-Type": "application/json",
     }
-    res = requests.post(url, json={"key_type": "totp", "totp": totp}, headers=headers, timeout=10)
-    data = res.json()
-    return data.get("token") or data.get("payload", {}).get("token")
+    resp = groww_session.post(url, headers=headers, json={"key_type": "totp", "totp": totp}, timeout=10)
+    resp.raise_for_status()
+    data = resp.json()
+    token = data.get("token") or data.get("access_token") or data.get("data", {}).get("token")
+    if not token:
+        raise RuntimeError(f"Unexpected token response: {data}")
+    return token
 
-def get_headers(token):
-    return {
-        "Accept": "application/json",
-        "Authorization": f"Bearer {token}",
-        "X-API-VERSION": "1.0"
-    }
 
-def get_nearest_expiry(token):
-    now = datetime.datetime.now(IST)
-    url = "https://api.groww.in/v1/historical/expiries"
-    params = {"exchange": "BSE", "underlying_symbol": "SENSEX", "year": now.year, "month": now.month}
-    res = requests.get(url, params=params, headers=get_headers(token), timeout=10)
-    if res.status_code != 200:
-        return None
-    expiries = res.json().get("payload", {}).get("expiries", [])
-    today_str = now.strftime("%Y-%m-%d")
-    upcoming = [e for e in expiries if e >= today_str]
-    return upcoming[0] if upcoming else (expiries[0] if expiries else None)
-
-def get_oi_sentiment(token, expiry_date):
-    url = "https://api.groww.in/v1/option-chain/exchange/BSE/underlying/SENSEX"
-    params = {"expiry_date": expiry_date}
-    res = requests.get(url, params=params, headers=get_headers(token), timeout=10)
-    if res.status_code != 200:
-        return None, None, 1.0, "NEUTRAL"
-
-    data = res.json()
-    strikes = data.get("payload", {}).get("strikes") or data.get("strikes", {})
-    if not strikes:
-        return None, None, 1.0, "NEUTRAL"
-
-    max_ce_oi, ce_wall = -1, None
-    max_pe_oi, pe_wall = -1, None
-    total_ce_oi, total_pe_oi = 0, 0
-
-    for strike_str, s_data in strikes.items():
-        strike = float(strike_str)
-        ce_oi = s_data.get("CE", {}).get("open_interest", 0)
-        pe_oi = s_data.get("PE", {}).get("open_interest", 0)
-        total_ce_oi += ce_oi
-        total_pe_oi += pe_oi
-
-        if ce_oi > max_ce_oi:
-            max_ce_oi, ce_wall = ce_oi, strike
-        if pe_oi > max_pe_oi:
-            max_pe_oi, pe_wall = pe_oi, strike
-
-    pcr = round(total_pe_oi / total_ce_oi, 2) if total_ce_oi > 0 else 1.0
-    if pcr >= 1.08:
-        bias = f"BULLISH (PCR: {pcr})"
-    elif pcr <= 0.92:
-        bias = f"BEARISH (PCR: {pcr})"
-    else:
-        bias = f"NEUTRAL (PCR: {pcr})"
-
-    return ce_wall, pe_wall, pcr, bias
-
-def get_sensex_ltp(token):
-    url = "https://api.groww.in/v1/live-data/quote"
+def get_sensex_spot() -> dict:
+    url = f"{GROWW_BASE}/live-data/quote"
     params = {"exchange": "BSE", "segment": "CASH", "trading_symbol": "SENSEX"}
-    res = requests.get(url, params=params, headers=get_headers(token), timeout=5)
-    if res.status_code != 200:
-        return None
-    return res.json().get("payload", {}).get("last_price")
+    resp = groww_session.get(url, params=params, timeout=5)
+    resp.raise_for_status()
+    payload = resp.json().get("payload", resp.json())
+    ohlc = payload.get("ohlc", {})
+    return {
+        "ltp": float(payload.get("last_price", 0)),
+        "open": float(ohlc.get("open", 0)),
+        "high": float(ohlc.get("high", 0)),
+        "low": float(ohlc.get("low", 0)),
+        "close": float(ohlc.get("close", 0)),
+    }
 
-def classify_market_regime(prices, session_open):
-    """
-    Classifies live price action into ONE_WAY, TWO_WAY, or CHOP
-    using Kaufman Efficiency Ratio (Net Move / Total Path) + Range Size.
-    """
-    pts = list(prices)
-    r_high = max(pts)
-    r_low = min(pts)
-    swing_range = r_high - r_low
 
-    # Sample every 10th tick (~30 sec) to filter micro-tick noise
-    sampled = pts[::10] if len(pts) >= 20 else pts
-    net_move = abs(sampled[-1] - sampled[0])
-    total_path = sum(abs(sampled[i] - sampled[i - 1]) for i in range(1, len(sampled)))
-    efficiency = round(net_move / total_path, 2) if total_path > 0 else 0.0
-    day_drift = abs(pts[-1] - session_open) if session_open else net_move
+def get_nearest_expiry() -> str:
+    url = f"{GROWW_BASE}/historical/contracts"
+    params = {"exchange": "BSE", "segment": "FNO", "underlying_symbol": "SENSEX"}
+    resp = groww_session.get(url, params=params, timeout=8)
+    resp.raise_for_status()
+    data = resp.json().get("payload", resp.json())
+    expiries = sorted(data.get("expiries", []))
+    today_str = now_ist().strftime("%Y-%m-%d")
+    valid = [e for e in expiries if e >= today_str]
+    return valid[0] if valid else expiries[-1]
 
-    if (efficiency >= 0.50 and swing_range >= 95) or (day_drift >= 160 and efficiency >= 0.42):
-        return "ONE_WAY", swing_range, efficiency
-    elif swing_range >= 130 and efficiency < 0.50:
-        return "TWO_WAY", swing_range, efficiency
-    else:
-        return "CHOP", swing_range, efficiency
 
-def is_before_market_close():
-    now = datetime.datetime.now(IST)
-    return now <= now.replace(hour=15, minute=30, second=0, microsecond=0)
+def get_filtered_option(expiry: str, spot: float, opt_type: str) -> dict | None:
+    url = f"{GROWW_BASE}/option-chain/exchange/BSE/underlying/SENSEX"
+    resp = groww_session.get(url, params={"expiry_date": expiry}, timeout=5)
+    resp.raise_for_status()
+    chain = resp.json().get("payload", resp.json())
+    strikes_map = chain.get("strikes", {})
 
-def allow_new_entries():
-    now = datetime.datetime.now(IST)
-    return now <= now.replace(hour=15, minute=5, second=0, microsecond=0)
+    atm_strike = round(spot / 100) * 100
+    candidate_strikes = (
+        [atm_strike, atm_strike - 100] if opt_type == "CE" else [atm_strike, atm_strike + 100]
+    )
 
-def is_eod_squareoff():
-    now = datetime.datetime.now(IST)
-    return now >= now.replace(hour=15, minute=22, second=0, microsecond=0)
-
-# ==========================================
-# 4. REGIME-ADAPTIVE UNLIMITED WAVE ENGINE
-# ==========================================
-start_time = time.time()
-MAX_RUN_SECONDS = 5 * 3600 + 20 * 60
-
-token = get_access_token()
-if not token:
-    print("Login failed. Check API_KEY and TOTP_SECRET.")
-    exit(1)
-
-expiry = get_nearest_expiry(token)
-today_str = datetime.datetime.now(IST).strftime("%Y-%m-%d")
-ce_wall, pe_wall, pcr, oi_bias = get_oi_sentiment(token, expiry)
-ltp = get_sensex_ltp(token)
-session_open = ltp
-
-price_window = deque(maxlen=400)  # ~20-min rolling window
-if ltp:
-    price_window.append(ltp)
-
-send_telegram(
-    f"SENSEX ADAPTIVE BOT ACTIVE ({today_str})\n"
-    f"Expiry: {expiry} | LTP: {ltp}\n"
-    f"OI Bias: {oi_bias}\n"
-    f"Resistance: {ce_wall} | Support: {pe_wall}\n"
-    f"Regimes: ONE-WAY (Uncapped Trail) | TWO-WAY (Swing Book) | CHOP (Auto-Pause)",
-    silent=True
-)
-
-last_oi_check = time.time()
-cooldown_until = 0
-signal_count = 0
-active_trade = None
-last_announced_regime = None
-
-while is_before_market_close() and (time.time() - start_time < MAX_RUN_SECONDS):
-    try:
-        if expiry and (time.time() - last_oi_check > 180):
-            new_ce, new_pe, new_pcr, new_bias = get_oi_sentiment(token, expiry)
-            if new_ce and new_pe:
-                ce_wall, pe_wall, pcr, oi_bias = new_ce, new_pe, new_pcr, new_bias
-            last_oi_check = time.time()
-
-        ltp = get_sensex_ltp(token)
-        if not ltp:
-            time.sleep(3)
+    for strike in candidate_strikes:
+        strike_data = strikes_map.get(str(strike)) or strikes_map.get(str(float(strike)))
+        if not strike_data:
+            continue
+        leg = strike_data.get(opt_type)
+        if not leg:
             continue
 
-        if not session_open:
-            session_open = ltp
+        ltp = float(leg.get("ltp", 0))
+        oi = int(leg.get("open_interest", 0))
+        vol = int(leg.get("volume", 0))
+        bid = float(leg.get("bid_price", ltp))
+        ask = float(leg.get("ask_price", ltp))
+        spread = round(abs(ask - bid), 2)
 
-        # 1. Manage Active Trade (Mode-Specific Exit Logic)
-        if active_trade:
-            side = active_trade["side"]
-            entry = active_trade["entry"]
-            strike = active_trade["strike"]
-            mode = active_trade["mode"]
+        if ltp >= 30.0 and oi >= 50000 and vol >= 10000 and spread <= 5.0:
+            return {
+                "strike": int(strike),
+                "type": opt_type,
+                "expiry": expiry,
+                "ltp": round(ltp, 2),
+                "spread": spread,
+            }
+    return None
 
-            if side == "CE":
-                if ltp > active_trade["peak"]:
-                    active_trade["peak"] = ltp
-                gain = ltp - entry
-                peak_gain = active_trade["peak"] - entry
 
-                # Breakeven lock
-                if gain >= BREAKEVEN_TRIGGER and active_trade["sl"] < entry + 20:
-                    active_trade["sl"] = round(entry + 20, 1)
-                    send_telegram(f"RISK-FREE ({strike} CE): +{round(gain)} pts | SL -> {active_trade['sl']}")
+def classify_regime(spot_data: dict) -> str:
+    ltp = spot_data["ltp"]
+    day_open = spot_data["open"] or ltp
+    day_high = spot_data["high"] or ltp
+    day_low = spot_data["low"] or ltp
+    intraday_range = day_high - day_low
 
-                # TWO-WAY mode: take full fixed profit before market swings back
-                if mode == "TWO_WAY" and ltp >= active_trade["t1"]:
-                    send_telegram(f"TWO-WAY TARGET HIT ({strike} CE @ {ltp}): Book Full +{round(gain)} pts!")
-                    cooldown_until = time.time() + COOLDOWN_SECONDS
-                    active_trade = None
+    if intraday_range < 140:
+        return "CHOP"
 
-                # ONE-WAY mode: book 50% at T1, let runner trail uncapped
-                elif mode == "ONE_WAY":
-                    if gain >= 130 and not active_trade["t1_hit"]:
-                        active_trade["t1_hit"] = True
-                        active_trade["sl"] = round(entry + 65, 1)
-                        send_telegram(f"T1 HIT ({strike} CE @ {ltp}): Book 50% (+130) | Uncapped Trail -> {active_trade['sl']}")
+    pos_in_range = (ltp - day_low) / max(intraday_range, 1)
+    if (pos_in_range >= 0.78 and ltp > day_open + 100) or (
+        pos_in_range <= 0.22 and ltp < day_open - 100
+    ):
+        return "ONE_WAY"
 
-                    if active_trade["t1_hit"]:
-                        trail_sl = round(active_trade["peak"] - RUNNER_TRAIL_GAP, 1)
-                        if trail_sl > active_trade["sl"]:
-                            active_trade["sl"] = trail_sl
-                            if round(peak_gain) - active_trade["last_notified"] >= 60:
-                                active_trade["last_notified"] = round(peak_gain)
-                                send_telegram(f"ONE-WAY RUNNER ({strike} CE): +{round(peak_gain)} pts | SL -> {active_trade['sl']}")
+    return "TWO_WAY"
 
-                if active_trade:
-                    if is_eod_squareoff():
-                        send_telegram(f"EOD EXIT ({strike} CE @ {ltp}): Net {round(gain):+} pts")
-                        active_trade = None
-                    elif ltp <= active_trade["sl"]:
-                        net = round(active_trade["sl"] - entry)
-                        tag = f"PROFIT LOCKED (+{net} pts)" if net > 0 else f"SL HIT ({net} pts)"
-                        send_telegram(f"{tag} ({strike} CE): Exit @ {ltp}")
-                        cooldown_until = time.time() + COOLDOWN_SECONDS
-                        active_trade = None
 
-            elif side == "PE":
-                if ltp < active_trade["peak"]:
-                    active_trade["peak"] = ltp
-                gain = entry - ltp
-                peak_gain = entry - active_trade["peak"]
+def format_risk_alert(side: str, regime: str, spot: float, level: float, contract: dict) -> str:
+    qty = DEFAULT_LOTS * LOT_SIZE  # 100 qty
+    entry_prem = contract["ltp"]
+    sl_points = round(MAX_RISK_PER_TRADE / qty, 1)  # 25.0 pts
+    sl_prem = max(1.0, round(entry_prem - sl_points, 1))
+    t1_prem = round(entry_prem + (sl_points * 1.5), 1)
+    t2_prem = round(entry_prem + (sl_points * 2.5), 1)
 
-                if gain >= BREAKEVEN_TRIGGER and active_trade["sl"] > entry - 20:
-                    active_trade["sl"] = round(entry - 20, 1)
-                    send_telegram(f"RISK-FREE ({strike} PE): +{round(gain)} pts | SL -> {active_trade['sl']}")
+    icon = "🟢" if side == "CE" else "🔴"
+    return (
+        f"{icon} <b>FAST {side} TRIGGER ({regime})</b>\n"
+        f"• <b>Spot:</b> {spot:,.2f} (Trigger: {level:,.0f})\n"
+        f"• <b>Strike:</b> <code>{contract['strike']} {side}</code> | <b>Prem:</b> ₹{entry_prem:.2f} (Spr: ₹{contract['spread']:.1f})\n"
+        f"• <b>System SL:</b> <b>₹{sl_prem:.1f}</b> (-₹{MAX_RISK_PER_TRADE:,})\n"
+        f"• <b>T1 (50%):</b> ₹{t1_prem:.1f} (+₹3,750) | <b>T2:</b> ₹{t2_prem:.1f}+ (+₹6,250+)\n"
+        f"<i>Place SL ₹{sl_prem:.1f} immediately. Daily Cap: -₹{MAX_DAILY_LOSS:,}.</i>"
+    )
 
-                if mode == "TWO_WAY" and ltp <= active_trade["t1"]:
-                    send_telegram(f"TWO-WAY TARGET HIT ({strike} PE @ {ltp}): Book Full +{round(gain)} pts!")
-                    cooldown_until = time.time() + COOLDOWN_SECONDS
-                    active_trade = None
 
-                elif mode == "ONE_WAY":
-                    if gain >= 130 and not active_trade["t1_hit"]:
-                        active_trade["t1_hit"] = True
-                        active_trade["sl"] = round(entry - 65, 1)
-                        send_telegram(f"T1 HIT ({strike} PE @ {ltp}): Book 50% (+130) | Uncapped Trail -> {active_trade['sl']}")
+def run_bot():
+    token = get_groww_access_token()
+    groww_session.headers.update({
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+    })
 
-                    if active_trade["t1_hit"]:
-                        trail_sl = round(active_trade["peak"] + RUNNER_TRAIL_GAP, 1)
-                        if trail_sl < active_trade["sl"]:
-                            active_trade["sl"] = trail_sl
-                            if round(peak_gain) - active_trade["last_notified"] >= 60:
-                                active_trade["last_notified"] = round(peak_gain)
-                                send_telegram(f"ONE-WAY RUNNER ({strike} PE): +{round(peak_gain)} pts | SL -> {active_trade['sl']}")
+    expiry = get_nearest_expiry()
+    spot_init = get_sensex_spot()
+    SESSION_STATE["date"] = now_ist().strftime("%Y-%m-%d")
+    SESSION_STATE["open_price"] = spot_init["open"] or spot_init["ltp"]
 
-                if active_trade:
-                    if is_eod_squareoff():
-                        send_telegram(f"EOD EXIT ({strike} PE @ {ltp}): Net {round(gain):+} pts")
-                        active_trade = None
-                    elif ltp >= active_trade["sl"]:
-                        net = round(entry - active_trade["sl"])
-                        tag = f"PROFIT LOCKED (+{net} pts)" if net > 0 else f"SL HIT ({net} pts)"
-                        send_telegram(f"{tag} ({strike} PE): Exit @ {ltp}")
-                        cooldown_until = time.time() + COOLDOWN_SECONDS
-                        active_trade = None
+    send_telegram(
+        f"⚡ <b>SENSEX FAST BOT ACTIVE (5s Scan)</b>\n"
+        f"• <b>Expiry:</b> {expiry} | <b>Spot:</b> {spot_init['ltp']:,.2f}\n"
+        f"• <b>Daily Cap:</b> -₹{MAX_DAILY_LOSS:,} | <b>SL:</b> -₹{MAX_RISK_PER_TRADE:,} (-25 pts)"
+    )
 
-        # 2. Classify Live Regime & Scan for Unlimited Adaptive Waves
-        if len(price_window) >= 60:
-            regime, swing_range, efficiency = classify_market_regime(price_window, session_open)
+    market_close = dtime(15, 25)
+    market_open = dtime(9, 15)
 
-            # Notify silently only when market character shifts
-            if regime != last_announced_regime:
-                last_announced_regime = regime
-                send_telegram(
-                    f"MARKET REGIME: {regime}\n"
-                    f"20m Range: {round(swing_range)} pts | Trend Efficiency: {efficiency}\n"
-                    f"Action: {'Uncapped Trend Waves' if regime == 'ONE_WAY' else ('Range-Edge Reversals' if regime == 'TWO_WAY' else 'Paused (Avoiding Chop)')}",
-                    silent=True
-                )
+    while True:
+        current_dt = now_ist()
+        if current_dt.time() >= market_close:
+            send_telegram(
+                f"🏁 <b>SESSION CLOSED</b> | Alerts: {SESSION_STATE['alert_count']} | Regime: {SESSION_STATE['regime']}"
+            )
+            break
 
-            if not active_trade and allow_new_entries() and time.time() >= cooldown_until:
-                r_high = max(price_window)
-                r_low = min(price_window)
-                mid_point = (r_high + r_low) / 2
+        if current_dt.time() < market_open:
+            time.sleep(5)
+            continue
 
-                # REGIME 1: ONE-WAY TREND -> Breakout + Uncapped Runner
+        loop_start = time.time()
+        try:
+            spot_data = get_sensex_spot()
+            ltp = spot_data["ltp"]
+            if ltp > 0:
+                regime = classify_regime(spot_data)
+                SESSION_STATE["regime"] = regime
+
+                day_high = spot_data["high"] or ltp
+                day_low = spot_data["low"] or ltp
+
                 if regime == "ONE_WAY":
-                    sl_pts = 115
-                    if ltp >= r_high + 15 and pcr >= 0.96:
-                        signal_count += 1
-                        atm_ce = int(round(ltp / 100) * 100)
-                        active_trade = {
-                            "mode": "ONE_WAY", "side": "CE", "strike": atm_ce,
-                            "entry": ltp, "peak": ltp, "sl": round(ltp - sl_pts, 1),
-                            "t1": round(ltp + 130, 1), "t1_hit": False, "last_notified": 130
-                        }
-                        price_window.clear()
-                        send_telegram(
-                            f"SIGNAL #{signal_count} [ONE-WAY TREND]: BUY {atm_ce} CE @ {ltp}\n"
-                            f"Target: Uncapped Trail (T1 @ {active_trade['t1']})\n"
-                            f"Stop Loss: {active_trade['sl']} (-{sl_pts} pts) | {oi_bias}"
-                        )
+                    ce_trigger = day_high - 15
+                    pe_trigger = day_low + 15
+                else:
+                    mid = (day_high + day_low) / 2
+                    ce_trigger = round((mid + 75) / 50) * 50
+                    pe_trigger = round((mid - 75) / 50) * 50
 
-                    elif ltp <= r_low - 15 and pcr <= 1.04:
-                        signal_count += 1
-                        atm_pe = int(round(ltp / 100) * 100)
-                        active_trade = {
-                            "mode": "ONE_WAY", "side": "PE", "strike": atm_pe,
-                            "entry": ltp, "peak": ltp, "sl": round(ltp + sl_pts, 1),
-                            "t1": round(ltp - 130, 1), "t1_hit": False, "last_notified": 130
-                        }
-                        price_window.clear()
-                        send_telegram(
-                            f"SIGNAL #{signal_count} [ONE-WAY TREND]: BUY {atm_pe} PE @ {ltp}\n"
-                            f"Target: Uncapped Trail (T1 @ {active_trade['t1']})\n"
-                            f"Stop Loss: {active_trade['sl']} (+{sl_pts} pts) | {oi_bias}"
-                        )
+                cooldown_ok = (loop_start - SESSION_STATE["last_alert_ts"]) >= ALERT_COOLDOWN_SEC
 
-                # REGIME 2: TWO-WAY SWING -> Fade Rejections Back Toward Range Mid/Opposite Side
-                elif regime == "TWO_WAY":
-                    sl_pts = 105
-                    tgt_pts = round(min(160, max(110, swing_range * 0.75)), 1)
-                    recent_peak = max(list(price_window)[-25:])
-                    recent_trough = min(list(price_window)[-25:])
+                if regime != "CHOP" and cooldown_ok:
+                    signal_side = None
+                    trigger_lvl = None
 
-                    # Rejection from top of wide two-way swing -> Buy PE
-                    if recent_peak >= r_high - 15 and ltp <= recent_peak - 35 and ltp > mid_point:
-                        signal_count += 1
-                        atm_pe = int(round(ltp / 100) * 100)
-                        active_trade = {
-                            "mode": "TWO_WAY", "side": "PE", "strike": atm_pe,
-                            "entry": ltp, "peak": ltp, "sl": round(ltp + sl_pts, 1),
-                            "t1": round(ltp - tgt_pts, 1), "t1_hit": False, "last_notified": 0
-                        }
-                        price_window.clear()
-                        send_telegram(
-                            f"SIGNAL #{signal_count} [TWO-WAY SWING]: BUY {atm_pe} PE @ {ltp}\n"
-                            f"Top Rejection Fade -> Book Target: {active_trade['t1']} (-{tgt_pts} pts)\n"
-                            f"Stop Loss: {active_trade['sl']} (+{sl_pts} pts)"
-                        )
+                    if ltp >= ce_trigger and (
+                        SESSION_STATE["last_signal_side"] != "CE"
+                        or abs(ltp - (SESSION_STATE["last_trigger_level"] or 0)) >= MIN_RETRIGGER_PTS
+                    ):
+                        signal_side = "CE"
+                        trigger_lvl = ce_trigger
+                    elif ltp <= pe_trigger and (
+                        SESSION_STATE["last_signal_side"] != "PE"
+                        or abs(ltp - (SESSION_STATE["last_trigger_level"] or 0)) >= MIN_RETRIGGER_PTS
+                    ):
+                        signal_side = "PE"
+                        trigger_lvl = pe_trigger
 
-                    # Bounce from bottom of wide two-way swing -> Buy CE
-                    elif recent_trough <= r_low + 15 and ltp >= recent_trough + 35 and ltp < mid_point:
-                        signal_count += 1
-                        atm_ce = int(round(ltp / 100) * 100)
-                        active_trade = {
-                            "mode": "TWO_WAY", "side": "CE", "strike": atm_ce,
-                            "entry": ltp, "peak": ltp, "sl": round(ltp - sl_pts, 1),
-                            "t1": round(ltp + tgt_pts, 1), "t1_hit": False, "last_notified": 0
-                        }
-                        price_window.clear()
-                        send_telegram(
-                            f"SIGNAL #{signal_count} [TWO-WAY SWING]: BUY {atm_ce} CE @ {ltp}\n"
-                            f"Bottom Bounce Fade -> Book Target: {active_trade['t1']} (+{tgt_pts} pts)\n"
-                            f"Stop Loss: {active_trade['sl']} (-{sl_pts} pts)"
-                        )
+                    if signal_side:
+                        contract = get_filtered_option(expiry, ltp, signal_side)
+                        if contract:
+                            send_telegram(format_risk_alert(signal_side, regime, ltp, trigger_lvl, contract))
+                            SESSION_STATE["alert_count"] += 1
+                            SESSION_STATE["last_alert_ts"] = time.time()
+                            SESSION_STATE["last_signal_side"] = signal_side
+                            SESSION_STATE["last_trigger_level"] = trigger_lvl
 
-                # REGIME 3: CHOP -> Automatically stays flat (zero signals) until price breaks out
+        except Exception as loop_err:
+            print(f"Loop error: {loop_err}")
 
-        price_window.append(ltp)
-        time.sleep(3)
+        elapsed = time.time() - loop_start
+        time.sleep(max(0.5, POLL_INTERVAL_SEC - elapsed))
 
-    except Exception as e:
-        print("Error:", e)
-        time.sleep(5)
 
-print("Session finished cleanly.")
+if __name__ == "__main__":
+    run_bot()
