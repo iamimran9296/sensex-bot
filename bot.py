@@ -183,6 +183,12 @@ def place_groww_entry_and_oco(trading_symbol: str, entry_ltp: float):
         )
         return {"entry_id": ref_entry, "oco_id": None}
 
+    order_headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "X-API-VERSION": "1.0",
+    }
+
     order_payload = {
         "trading_symbol": trading_symbol,
         "quantity": ORDER_QTY,
@@ -194,8 +200,14 @@ def place_groww_entry_and_oco(trading_symbol: str, entry_ltp: float):
         "transaction_type": "BUY",
         "order_reference_id": ref_entry,
     }
-    r_ord = groww_session.post(f"{GROWW_BASE}/order/create", json=order_payload, timeout=5)
-    r_ord.raise_for_status()
+    r_ord = groww_session.post(
+        f"{GROWW_BASE}/order/create",
+        headers=order_headers,
+        json=order_payload,
+        timeout=5,
+    )
+    if r_ord.status_code != 200:
+        raise RuntimeError(f"HTTP {r_ord.status_code}: {r_ord.text}")
 
     sl_limit = round(max(0.5, sl_trig - 2.0), 1)
     ref_oco = f"OCO-{uuid.uuid4().hex[:10].upper()}"
@@ -213,8 +225,14 @@ def place_groww_entry_and_oco(trading_symbol: str, entry_ltp: float):
         "target": {"trigger_price": f"{t1_trig:.2f}", "order_type": "LIMIT", "price": f"{t1_trig:.2f}"},
         "stop_loss": {"trigger_price": f"{sl_trig:.2f}", "order_type": "SL", "price": f"{sl_limit:.2f}"},
     }
-    r_oco = groww_session.post(f"{GROWW_BASE}/order/smart/create", json=oco_payload, timeout=5)
-    r_oco.raise_for_status()
+    r_oco = groww_session.post(
+        f"{GROWW_BASE}/order/smart/create",
+        headers=order_headers,
+        json=oco_payload,
+        timeout=5,
+    )
+    if r_oco.status_code != 200:
+        raise RuntimeError(f"OCO HTTP {r_oco.status_code}: {r_oco.text}")
     oco_id = r_oco.json().get("payload", r_oco.json()).get("smart_order_id")
 
     send_telegram(
@@ -222,7 +240,6 @@ def place_groww_entry_and_oco(trading_symbol: str, entry_ltp: float):
         f"🛡 Broker OCO Active | SL: ₹{sl_trig:.1f} | Target: ₹{t1_trig:.1f}"
     )
     return {"entry_id": ref_entry, "oco_id": oco_id}
-
 
 
 
