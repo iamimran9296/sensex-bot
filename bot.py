@@ -481,6 +481,24 @@ def run_bot():
                             }
                     elif regime == "ONE_WAY":
                         if ltp >= (r_high - 10):
-                            pending_signal = {
-                                "side": "CE",
+                                                        pending_signal = {
+                                "side": "PE",
                                 "mode": "ONE_WAY",
+                                "reason": "Breakdown Confirmed",
+                                "level": r_low + 10,
+                                "extreme": ltp,
+                                "target_pts": 130.0,
+                                "ts": loop_start,
+                                "ticks": 1,
+                            }
+
+        except Exception as loop_err:
+            print(f"Loop error: {loop_err}")
+
+        elapsed = time.time() - loop_start
+        time.sleep(max(0.5, POLL_INTERVAL_SEC - elapsed))
+
+
+if __name__ == "__main__":
+    run_bot()
+
