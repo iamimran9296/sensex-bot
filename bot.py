@@ -171,7 +171,7 @@ def get_option_contract_for_order(expiry: str, strike: int, opt_type: str):
     except Exception as e:
         print(f"Contract fetch error: {e}")
         return None
-def place_groww_entry_and_oco(trading_symbol: str, entry_ltp: float):
+ def place_groww_entry_and_oco(trading_symbol: str, entry_ltp: float):
     ref_entry = f"ENT-{uuid.uuid4().hex[:10].upper()}"
     sl_trig = round(max(1.0, entry_ltp - OPT_SL_PTS), 1)
     t1_trig = round(entry_ltp + OPT_T1_PTS, 1)
@@ -240,6 +240,7 @@ def place_groww_entry_and_oco(trading_symbol: str, entry_ltp: float):
         f"🛡 Broker OCO Active | SL: ₹{sl_trig:.1f} | Target: ₹{t1_trig:.1f}"
     )
     return {"entry_id": ref_entry, "oco_id": oco_id}
+       
 
 
 
