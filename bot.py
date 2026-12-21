@@ -17,7 +17,7 @@ IST = pytz.timezone("Asia/Kolkata")
 GROWW_BASE = "https://api.groww.in/v1"
 
 # --- AUTO-EXECUTION & RISK SWITCH ---
-LIVE_TRADING = False        # LINE 20: Keep False for Paper Mode; set True ONLY to place real Groww orders
+LIVE_TRADING = True        # LINE 20: Keep False for Paper Mode; set True ONLY to place real Groww orders
 LOT_SIZE = 20               # BSE SENSEX 1 lot = 20 qty
 DEFAULT_LOTS = 5            # 5 lots = 100 qty
 ORDER_QTY = LOT_SIZE * DEFAULT_LOTS
